@@ -1,5 +1,3 @@
-DRAFT: wording not yet Julian's
-
 # Claude skills
 
 Skills for Claude Code, from [Making AI Practical](https://makingaipractical.com). Each folder is one skill.
