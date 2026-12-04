@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+# Part of the ask-an-outside-model skill.
+"""ask-model: hand a piece of work to another AI model, hosted in the EU, and print its answer.
+
+It works with your own key from LLMBase (llmbase.ai) or Melious (melious.ai). Both speak the
+same request format (OpenAI's chat completions), so one small script serves both. It needs
+only Python 3, which macOS (with git installed) and Linux already have.
+
+    python3 ask-model setup          # opens a page in your browser: choose the provider, paste your key
+    python3 ask-model check          # is the key set, and does the provider answer?
+    python3 ask-model models         # the models your provider offers today
+    python3 ask-model ask BRIEF.txt  # send the brief, print the answer
+    python3 ask-model ask --model kimi --system ROLE.txt BRIEF.txt
+
+The key is kept in ~/.config/ask-an-outside-model/config.json, readable only by you. Paste it into
+the page `setup` opens, never into a chat with Claude. `setup --terminal` asks for it here instead.
+"""
+from __future__ import annotations   # Python 3.9, as on macOS with the Command Line Tools
+
+import argparse
+import contextlib
+import getpass
+import io
+import http.client
+import json
+import os
+import re
+import socket
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+PROVIDERS = {
+    "llmbase": {
+        "name": "LLMBase",
+        "base": "https://api.llmbase.ai/v1",
+        "default_model": "deepseek/deepseek-v4.1-flash",
+        "credit_page": "https://llmbase.ai (Dashboard, API Keys / Balance)",
+        "key_start": "llmbase_",
+    },
+    "melious": {
+        "name": "Melious",
+        "base": "https://api.melious.ai/v1",
+        "default_model": "deepseek-v4.1-flash",
+        "credit_page": "https://melious.ai/account (credits)",
+        "key_start": "sk-mel-",
+    },
+}
+CONFIG = Path(os.environ.get("ASK_MODEL_CONFIG", "~/.config/ask-an-outside-model/config.json")).expanduser()
+TIMEOUT = 300
+
+
+def fail(message: str, code: int = 1):
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
+def load_config() -> dict:
+    """Provider, key and default model. Environment variables win (for testing)."""
+    cfg = {}
+    if CONFIG.is_file():
+        try:
+            cfg = json.loads(CONFIG.read_text())
+        except ValueError:
+            fail(f"The settings file {CONFIG} is damaged. Run setup again.")
+    if os.environ.get("ASK_MODEL_PROVIDER"):
+        cfg["provider"] = os.environ["ASK_MODEL_PROVIDER"]
+    if os.environ.get("ASK_MODEL_API_KEY"):
+        cfg["api_key"] = os.environ["ASK_MODEL_API_KEY"]
+    if not cfg.get("provider") or not cfg.get("api_key"):
+        fail("No key is set up yet. Run setup: it opens a page in the browser where you paste your key.")
+    if cfg["provider"] not in PROVIDERS:
+        fail(f"Unknown provider '{cfg['provider']}'. Run setup again.")
+    cfg["base"] = os.environ.get("ASK_MODEL_BASE_URL", PROVIDERS[cfg["provider"]]["base"]).rstrip("/")
+    cfg.setdefault("model", PROVIDERS[cfg["provider"]]["default_model"])
+    return cfg
+
+
+def call(cfg: dict, method: str, path: str, body: dict | None = None) -> dict:
+    """One request to the provider. Errors come back as one plain sentence."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(cfg["base"] + path, data=data, method=method, headers={
+        "Authorization": f"Bearer {cfg['api_key']}",
+        "Content-Type": "application/json",
+        "User-Agent": "ask-an-outside-model/1",
+    })
+    name = PROVIDERS[cfg["provider"]]["name"]
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            raw = r.read().decode(errors="replace")
+        try:
+            return json.loads(raw)
+        except ValueError:
+            fail(f"{name} sent back something that is not an answer: {raw[:200]}")
+    except urllib.error.HTTPError as e:
+        text = e.read().decode(errors="replace")
+        low = text.lower()
+        if e.code == 401 or e.code == 403:
+            fail(f"{name} refused the key. Check it on their site, then run setup again and paste it.")
+        if e.code == 402 or "insufficient" in low or "billing" in low:
+            fail(f"Your {name} account has no credit left. Top it up at {PROVIDERS[cfg['provider']]['credit_page']}.")
+        if e.code == 429:
+            fail(f"{name} says too many requests. Wait a minute and try again.")
+        if e.code == 404 or (e.code == 400 and "model" in low and any(
+                w in low for w in ("not found", "does not exist", "unknown", "invalid model", "not supported"))):
+            fail(f"{name} does not offer the model '{body.get('model') if body else ''}'. "
+                 "Run `ask-model models` to see what it offers today.")
+        fail(f"{name} answered with an error ({e.code}): {text[:300]}")
+    except urllib.error.URLError as e:
+        fail(f"Could not reach {name}: {e.reason}. Is the computer online?")
+    except (ConnectionError, http.client.HTTPException) as e:
+        fail(f"The connection to {name} broke off ({type(e).__name__}). Try again in a moment.")
+    except (TimeoutError, socket.timeout):   # socket.timeout is separate before Python 3.10
+        fail(f"{name} took longer than {TIMEOUT} seconds. Try a shorter brief or a faster model.")
+
+
+def model_list(cfg: dict) -> list[dict]:
+    """The chat models offered today, with whatever the provider says about them.
+    Embedding models cannot answer a brief, so they are left out."""
+    path = "/models?metadata=true" if cfg["provider"] == "llmbase" else "/models"
+    return sorted((m for m in call(cfg, "GET", path).get("data", [])
+                   if m.get("id") and "embed" not in m["id"].lower()), key=lambda m: m["id"])
+
+
+def model_ids(cfg: dict) -> list[str]:
+    return [m["id"] for m in model_list(cfg)]
+
+
+def describe(m: dict, currency: str) -> str:
+    """One plain line per model: price for a typical call, context, and a retirement notice."""
+    bits = []
+    pr = m.get("pricing") or {}
+    try:
+        cin, cout = float(pr["prompt"]), float(pr["completion"])   # per token
+        typical = cin * 1000 + cout * 700                           # a brief of ~1,000 tokens, answer of ~700
+        bits.append(f"{currency}{cin * 1e6:.2f} in / {currency}{cout * 1e6:.2f} out per million tokens"
+                    f" (a typical call: {typical * 100:.2f} cents)")
+    except (KeyError, TypeError, ValueError):
+        pass
+    if m.get("context_length"):
+        bits.append(f"reads up to {int(m['context_length']) // 1000}k tokens")
+    retiring = re.search(r"migrate to (\S+) before (.+?\d{4})", m.get("description") or "", re.I)
+    if retiring:
+        bits.append(f"BEING RETIRED on {retiring.group(2)}: use {retiring.group(1)} instead")
+    return "; ".join(bits)
+
+
+def resolve(cfg: dict, wanted: str) -> str:
+    """Turns a loose name ('kimi', 'glm-5.3-flash') into an ID the provider offers."""
+    ids = model_ids(cfg)
+    if wanted in ids:
+        return wanted
+    short = wanted.split("/")[-1].lower()
+    for test in (lambda i: i.split("/")[-1].lower() == short,
+                 lambda i: short in i.lower()):
+        hits = [i for i in ids if test(i)]
+        if len(hits) == 1:
+            return hits[0]
+        default = cfg["model"].split("/")[-1].lower()
+        preferred = [i for i in hits if i.split("/")[-1].lower() == default]
+        if len(preferred) == 1:   # 'deepseek' fits two models; the default is one of them
+            return preferred[0]
+        if len(hits) > 1:
+            fail(f"'{wanted}' fits several models: {', '.join(hits)}. Name one of them.")
+    fail(f"No model called '{wanted}'. Run `ask-model models` to see what is offered today.")
+
+
+def save_key(provider: str, key: str):
+    """Writes the key to a file only this user can read."""
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(CONFIG.parent, 0o700)
+    fd = os.open(CONFIG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"provider": provider, "api_key": key,
+                   "model": PROVIDERS[provider]["default_model"]}, f, indent=2)
+    os.chmod(CONFIG, 0o600)
+
+
+def checked() -> tuple:
+    """Runs check and returns (worked, the sentence it printed)."""
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            cmd_check(None)
+        return True, out.getvalue().strip()
+    except SystemExit:
+        return False, err.getvalue().strip()
+
+
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Ask an Outside Model: your key</title>
+<style>
+ body{font-family:-apple-system,system-ui,sans-serif;background:#f6f1e9;color:#2b2622;margin:0;padding:32px 16px}
+ main{max-width:520px;margin:0 auto;background:#fffdf9;border:1px solid #e4dccf;border-radius:10px;padding:28px}
+ h1{font-size:1.4rem;margin:0 0 6px} p{line-height:1.5} label{display:block;margin:10px 0}
+ input[type=password]{width:100%;box-sizing:border-box;font-size:1rem;padding:10px;border:1px solid #c9bfb0;border-radius:6px}
+ button{margin-top:16px;font-size:1rem;padding:10px 22px;border:0;border-radius:6px;background:#2b2622;color:#fff;cursor:pointer}
+ .msg{padding:12px 14px;border-radius:6px;margin:14px 0} .ok{background:#e3f0e0} .bad{background:#f6e0dc}
+ small{color:#6d6358}
+</style></head><body><main>
+<h1>Ask an Outside Model: your key</h1>
+{message}
+{form}
+</main></body></html>"""
+
+FORM = """<p>Paste the API key you made on your provider's site. It is saved on this computer only,
+in a file only you can read. It does not go through the chat with Claude.</p>
+<form method="post" action="/{token}/save">
+<label><input type="radio" name="provider" value="llmbase" {llmbase}> LLMBase
+ <small>(key from <a href="https://llmbase.ai" target="_blank">llmbase.ai</a>: Dashboard, API Keys)</small></label>
+<label><input type="radio" name="provider" value="melious" {melious}> Melious
+ <small>(key from <a href="https://melious.ai/account/api" target="_blank">melious.ai</a>: Account, API keys)</small></label>
+<label>Your key<br><input type="password" name="key" autocomplete="off" autofocus required></label>
+<button type="submit">Save and check</button>
+</form>"""
+
+
+def setup_in_browser():
+    """Opens a page on this computer where the person pastes the key, then checks it."""
+    import html
+    import secrets
+    import threading
+    import urllib.parse
+    import webbrowser
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    token = secrets.token_urlsafe(16)          # only the page we open knows this address
+    result = {}
+    done = threading.Event()
+
+    def page(message="", provider="melious", show_form=True):
+        form = FORM.format(token=token, llmbase="checked" if provider == "llmbase" else "",
+                           melious="checked" if provider == "melious" else "") if show_form else ""
+        return PAGE.replace("{message}", message).replace("{form}", form).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, body: bytes, code: int = 200):
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path != f"/{token}":
+                return self.reply(b"Not here.", 404)
+            self.reply(page())
+
+        def do_POST(self):
+            if self.path != f"/{token}/save":
+                return self.reply(b"Not here.", 404)
+            n = int(self.headers.get("Content-Length") or 0)
+            form = urllib.parse.parse_qs(self.rfile.read(n).decode())
+            provider = (form.get("provider") or [""])[0]
+            key = (form.get("key") or [""])[0].strip()
+            if provider not in PROVIDERS or not key or any(c.isspace() for c in key):
+                return self.reply(page('<div class="msg bad">Choose a provider and paste one key, '
+                                       'with no spaces.</div>', provider or "melious"))
+            save_key(provider, key)
+            ok, said = checked()
+            if ok:
+                result["said"] = said
+                self.reply(page(f'<div class="msg ok"><b>Saved and checked.</b> {html.escape(said)}</div>'
+                                '<p>You can close this tab and go back to Claude.</p>', show_form=False))
+                done.set()
+            else:
+                self.reply(page(f'<div class="msg bad"><b>The key was saved, but the check failed.</b> '
+                                f'{html.escape(said)}</div><p>Fix it and paste the key again.</p>', provider))
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)   # this computer only, a free port
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/{token}"
+    print(f"Opening a page in your browser to paste your key: {url}", flush=True)
+    if os.environ.get("ASK_MODEL_URL_FILE"):     # for testing: lets a test fill in the page
+        Path(os.environ["ASK_MODEL_URL_FILE"]).write_text(url)
+    if os.environ.get("ASK_MODEL_NO_BROWSER") != "1":
+        webbrowser.open(url)
+    finished = done.wait(timeout=540)
+    time.sleep(0.5)                              # let the last page reach the browser
+    server.shutdown()
+    if not finished:
+        fail("No key was saved: nine minutes passed without one. Ask Claude to run setup again.")
+    print(result["said"])
+
+
+def setup_in_terminal():
+    if not sys.stdin.isatty():
+        fail("The terminal setup needs a terminal. Without --terminal, setup opens a page in the browser.")
+    print("Which provider is your key from?\n  1  LLMBase (llmbase.ai)\n  2  Melious (melious.ai)")
+    provider = {"1": "llmbase", "2": "melious"}.get(input("Type 1 or 2: ").strip())
+    if not provider:
+        fail("Please type 1 or 2.")
+    key = getpass.getpass(f"Paste your {PROVIDERS[provider]['name']} key (it stays hidden), then press Return: ").strip()
+    if not key:
+        fail("No key was pasted.")
+    save_key(provider, key)
+    print(f"Saved in {CONFIG} (only you can read it). Checking it now...")
+    cmd_check(None)
+
+
+def cmd_setup(a):
+    setup_in_terminal() if a.terminal else setup_in_browser()
+
+
+def cmd_check(_a):
+    cfg = load_config()
+    name = PROVIDERS[cfg["provider"]]["name"]
+    ids = model_ids(cfg)
+    if cfg["provider"] == "llmbase":
+        call(cfg, "GET", "/balance")   # /models answers without a key; this one needs it
+    try:   # a key that works is the point here; a renamed default model is said, not a failure
+        with contextlib.redirect_stderr(io.StringIO()):
+            default = f"Default model: {resolve(cfg, cfg['model'])}."
+    except SystemExit:
+        default = (f"The default model {cfg['model']} is not on its list today; "
+                   "name one from `ask-model models` when you ask.")
+    print(f"OK: {name} accepts the key and offers {len(ids)} models. {default}")
+
+
+def cmd_models(_a):
+    cfg = load_config()
+    currency = "$" if cfg["provider"] == "llmbase" else ""
+    default = cfg["model"].split("/")[-1].lower()
+    for m in model_list(cfg):
+        mark = "   (default)" if m["id"].split("/")[-1].lower() == default else ""
+        info = describe(m, currency)
+        print(m["id"] + mark + (f"\n    {info}" if info else ""))
+
+
+def read_text(arg: str) -> str:
+    if arg == "-":
+        return sys.stdin.read()
+    p = Path(arg).expanduser()
+    if not p.is_file():
+        fail(f"No file {p}. Write the brief to a file first and pass its path.")
+    return p.read_text()
+
+
+def cmd_ask(a):
+    cfg = load_config()
+    model = resolve(cfg, a.model or cfg["model"])   # the default too: providers rename models
+    messages = []
+    if a.system:
+        messages.append({"role": "system", "content": read_text(a.system)})
+    messages.append({"role": "user", "content": read_text(a.brief)})
+    body = {"model": model, "messages": messages, "max_tokens": a.max_tokens}
+    if a.temperature is not None:
+        body["temperature"] = a.temperature
+    out = call(cfg, "POST", "/chat/completions", body)
+    choice = (out.get("choices") or [{}])[0]
+    text = (choice.get("message") or {}).get("content") or ""
+    used = out.get("usage") or {}
+    name = PROVIDERS[cfg["provider"]]["name"]
+    print(f"=== Answer from {out.get('model', model)} via {name} ===")
+    print(text.strip() or "(The model returned no text.)")
+    cost = used.get("cost")
+    spent = f", cost {(used.get('cost_details') or {}).get('currency', '')} {cost:.5f}".replace("USD ", "$") \
+        if isinstance(cost, (int, float)) else ""
+    print(f"=== End. Tokens: {used.get('prompt_tokens', '?')} in, {used.get('completion_tokens', '?')} out{spent} ===")
+    if choice.get("finish_reason") == "length":
+        print("(The answer was cut off at the length limit. Split the job into smaller pieces, or ask "
+              "again with --max-tokens set higher if the model allows it.)")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ask-model", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    st = sub.add_parser("setup", help="opens a page in your browser where you paste your key")
+    st.add_argument("--terminal", action="store_true", help="ask for the key in this terminal instead")
+    sub.add_parser("check", help="is the key set, and does the provider answer?")
+    sub.add_parser("models", help="the models your provider offers today")
+    ask = sub.add_parser("ask", help="send a brief, print the answer")
+    ask.add_argument("brief", help="file with the brief, or - to read it from stdin")
+    ask.add_argument("--model", help="a model ID or a loose name such as kimi or glm-5.3-flash")
+    ask.add_argument("--system", help="file with a role or instructions for the model")
+    # The longest answer, thinking included. Only what is written is billed, so a high cap costs
+    # nothing on a short job; 32,000 is the most Qwen accepts on LLMBase, so it suits every model.
+    ask.add_argument("--max-tokens", type=int, default=32000)
+    ask.add_argument("--temperature", type=float)
+    a = ap.parse_args(argv)
+    {"setup": cmd_setup, "check": cmd_check, "models": cmd_models, "ask": cmd_ask}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
