@@ -1,6 +1,6 @@
 ---
 name: ask-an-outside-model
-description: "Hand a piece of work to an outside AI model hosted in the EU (DeepSeek, Kimi, GLM, Qwen, gpt-oss, Mistral), through my own LLMBase or Melious key, and show me its answer next to yours. Use when I ask for an outside or another model's take, a second opinion, a different voice or style, name one of these models, or ask which of them to use."
+description: "Hands a piece of work to an outside AI model hosted in the EU (DeepSeek, Kimi, GLM, Qwen, gpt-oss, Mistral), through the person's own LLMBase or Melious key, and shows its answer next to Claude's. Use when the person asks for an outside or another model's take, a second opinion, a different voice or style, names one of these models, or asks which of them to use."
 allowed-tools: Bash(python3 "${CLAUDE_SKILL_DIR}/scripts/ask-model" *)
 ---
 
@@ -48,13 +48,16 @@ one after another.
 
 ## Choosing a model
 
-`python3 "${CLAUDE_SKILL_DIR}/scripts/ask-model" models` lists what my provider offers today,
-with the price of a typical call, how much text each model reads, and any model being retired.
+`python3 "${CLAUDE_SKILL_DIR}/scripts/ask-model" models` lists what my providers offer today,
+with the price of a typical call where the provider gives one, how much text each model reads,
+and any model being retired. When I have keys for both LLMBase and Melious, it lists each under
+its name, my default provider first.
 When I ask what models I can use, run it and show me the list as it comes.
 A loose name works when it fits one model: `--model glm-5.3-flash`, `--model deepseek` (my
 default is chosen when it is one of several). When I name a family that has several models,
 such as Kimi or Qwen, run `models` first and pick the one that fits what I asked for; say
-which you picked.
+which you picked. A model my default provider does not offer is asked at my other provider, if
+I have a key there. Add `--provider llmbase` or `--provider melious` when I name the provider.
 
 When I ask which model to use, or how two models differ, read `${CLAUDE_SKILL_DIR}/Models.md`
 first and answer from it: who makes each, what it costs, what to watch for, which to try first.
@@ -66,6 +69,8 @@ When I ask you to set up my key, or the script says no key is set up, run
 page in my browser where I choose my provider and paste the key myself, and it waits until I
 have. Before you run it, tell me in one line: a page will open in my browser, where I choose my
 provider, paste my key and press *Save and check*. Afterwards, report the line it prints.
+I can keep a key for each provider: saving one keeps the other, and the key saved last becomes
+my default.
 
 Never ask for my API key in the chat, and never open or print
 `~/.config/ask-an-outside-model/config.json`. If I paste a key into the chat anyway, don't use it:
@@ -82,5 +87,5 @@ my yes.
 
 ## When it fails
 
-The script says what went wrong in one sentence (no credit, wrong key, unknown model). Tell
-me that sentence and what I can do about it.
+The script says what went wrong in one sentence (no credit, wrong key, a key without the
+permissions it needs, unknown model). Tell me that sentence and what I can do about it.

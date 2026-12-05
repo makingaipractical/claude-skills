@@ -14,7 +14,7 @@ The first time you use it, Claude reads this file and helps you with what is mis
 | Site | [llmbase.ai](https://llmbase.ai) | [melious.ai](https://melious.ai) |
 | Credit | Prepaid in US dollars, from $5 | Prepaid in euros; credits do not expire |
 | Pay by | Card, Apple Pay or Google Pay | Card |
-| Where the key is | *Dashboard → API Keys* | *Account → API keys → Create API key* |
+| Where the key is | *Dashboard → API Keys* | *Account → API keys → Create API key*, and tick the permissions **inference.chat** and **inference.models** |
 
 Add a few euros or dollars of credit, then create an API key and copy it. It is shown only once,
 so keep the tab open until the key is saved.
@@ -24,7 +24,10 @@ so keep the tab open until the key is saved.
 Claude opens a page in your browser. Choose LLMBase or Melious, paste your key and press
 *Save and check*. When the page says **Saved and checked**, close it and go back to Claude.
 
-The key is kept in a file on your computer that only you can read. Never paste it into the chat
+You can keep a key for each provider: saving a Melious key keeps your LLMBase key. The key you
+saved last is used, unless you tell Claude to use the other provider.
+
+The keys are kept in a file on your computer that only you can read. Never paste it into the chat
 with Claude: the page is there so the key never goes through the chat.
 
 ## What it costs
@@ -47,6 +50,8 @@ Why these two providers, and what they do with your text: the course page *Priva
   comes with them.
 - **"refused the key"**: the key was copied wrong or deleted. Make a new one and say
   "Set up my key" again.
+- **"the key lacks the permission"**: the key was made without the permissions it needs. Make a
+  new key with *inference.chat* and *inference.models* ticked and say "Set up my key" again.
 - **"no credit left"**: top up on the provider's site.
 - Anything else: Claude tells you what went wrong in one sentence. Ask it what to do.
 

@@ -7,13 +7,16 @@ same request format (OpenAI's chat completions), so one small script serves both
 only Python 3, which macOS (with git installed) and Linux already have.
 
     python3 ask-model setup          # opens a page in your browser: choose the provider, paste your key
-    python3 ask-model check          # is the key set, and does the provider answer?
-    python3 ask-model models         # the models your provider offers today
+    python3 ask-model check          # are the keys set, and do the providers answer?
+    python3 ask-model models         # the models each of your providers offers today
     python3 ask-model ask BRIEF.txt  # send the brief, print the answer
     python3 ask-model ask --model kimi --system ROLE.txt BRIEF.txt
+    python3 ask-model ask --provider llmbase BRIEF.txt
 
-The key is kept in ~/.config/ask-an-outside-model/config.json, readable only by you. Paste it into
-the page `setup` opens, never into a chat with Claude. `setup --terminal` asks for it here instead.
+The keys are kept in ~/.config/ask-an-outside-model/config.json, readable only by you, one for each
+provider: saving a Melious key keeps your LLMBase key, and the key saved last is the default.
+Paste a key into the page `setup` opens, never into a chat with Claude. `setup --terminal` asks
+for it here instead.
 """
 from __future__ import annotations   # Python 3.9, as on macOS with the Command Line Tools
 
@@ -38,6 +41,7 @@ PROVIDERS = {
         "base": "https://api.llmbase.ai/v1",
         "default_model": "deepseek/deepseek-v4.1-flash",
         "credit_page": "https://llmbase.ai (Dashboard, API Keys / Balance)",
+        "key_page": "https://llmbase.ai (Dashboard, API Keys)",
         "key_start": "llmbase_",
     },
     "melious": {
@@ -45,6 +49,7 @@ PROVIDERS = {
         "base": "https://api.melious.ai/v1",
         "default_model": "deepseek-v4.1-flash",
         "credit_page": "https://melious.ai/account (credits)",
+        "key_page": "https://melious.ai/account/api (Account, API keys)",
         "key_start": "sk-mel-",
     },
 }
@@ -57,25 +62,60 @@ def fail(message: str, code: int = 1):
     sys.exit(code)
 
 
-def load_config() -> dict:
-    """Provider, key and default model. Environment variables win (for testing)."""
-    cfg = {}
-    if CONFIG.is_file():
-        try:
-            cfg = json.loads(CONFIG.read_text())
-        except ValueError:
-            fail(f"The settings file {CONFIG} is damaged. Run setup again.")
-    if os.environ.get("ASK_MODEL_PROVIDER"):
-        cfg["provider"] = os.environ["ASK_MODEL_PROVIDER"]
-    if os.environ.get("ASK_MODEL_API_KEY"):
-        cfg["api_key"] = os.environ["ASK_MODEL_API_KEY"]
-    if not cfg.get("provider") or not cfg.get("api_key"):
+def read_settings() -> dict:
+    """{"default": provider, "keys": {provider: {"api_key": ..., "model": ...}}}.
+    A file from before 4 Dec 2026 holds one provider; it is read as one key."""
+    if not CONFIG.is_file():
+        return {"default": None, "keys": {}}
+    try:
+        raw = json.loads(CONFIG.read_text())
+    except ValueError:
+        fail(f"The settings file {CONFIG} is damaged. Run setup again.")
+    if "keys" not in raw and raw.get("provider"):          # the one-key file of 1 Dec
+        raw = {"default": raw["provider"],
+               "keys": {raw["provider"]: {k: raw[k] for k in ("api_key", "model") if k in raw}}}
+    raw.setdefault("keys", {})
+    raw = {"default": raw.get("default"), "keys": {p: v for p, v in raw["keys"].items()
+                                                    if p in PROVIDERS and v.get("api_key")}}
+    if raw["default"] not in raw["keys"]:
+        raw["default"] = next(iter(raw["keys"]), None)
+    return raw
+
+
+def saved_providers() -> list[str]:
+    """The providers with a key, the default first."""
+    if os.environ.get("ASK_MODEL_PROVIDER") and os.environ.get("ASK_MODEL_API_KEY"):
+        return [os.environ["ASK_MODEL_PROVIDER"]]
+    st = read_settings()
+    return sorted(st["keys"], key=lambda p: p != st["default"])
+
+
+def provider_config(provider: str, key: str, model: str | None = None) -> dict:
+    return {"provider": provider, "api_key": key,
+            "base": os.environ.get("ASK_MODEL_BASE_URL", PROVIDERS[provider]["base"]).rstrip("/"),
+            "model": model or PROVIDERS[provider]["default_model"]}
+
+
+def load_config(provider: str | None = None) -> dict:
+    """Provider, key and default model for one provider: the one named, else the default.
+    ASK_MODEL_PROVIDER with ASK_MODEL_API_KEY stand in for the file (for testing)."""
+    if os.environ.get("ASK_MODEL_PROVIDER") and os.environ.get("ASK_MODEL_API_KEY"):
+        env = os.environ["ASK_MODEL_PROVIDER"]
+        if env not in PROVIDERS:
+            fail(f"Unknown provider '{env}'.")
+        if provider and provider != env:
+            fail(f"No {PROVIDERS[provider]['name']} key is set up.")
+        return provider_config(env, os.environ["ASK_MODEL_API_KEY"])
+    st = read_settings()
+    if not st["keys"]:
         fail("No key is set up yet. Run setup: it opens a page in the browser where you paste your key.")
-    if cfg["provider"] not in PROVIDERS:
-        fail(f"Unknown provider '{cfg['provider']}'. Run setup again.")
-    cfg["base"] = os.environ.get("ASK_MODEL_BASE_URL", PROVIDERS[cfg["provider"]]["base"]).rstrip("/")
-    cfg.setdefault("model", PROVIDERS[cfg["provider"]]["default_model"])
-    return cfg
+    provider = provider or st["default"]
+    if provider not in st["keys"]:
+        have = ", ".join(PROVIDERS[p]["name"] for p in st["keys"])
+        fail(f"No {PROVIDERS[provider]['name']} key is set up (you have: {have}). "
+             "Run setup to add one.")
+    k = st["keys"][provider]
+    return provider_config(provider, k["api_key"], k.get("model"))
 
 
 def call(cfg: dict, method: str, path: str, body: dict | None = None) -> dict:
@@ -97,6 +137,12 @@ def call(cfg: dict, method: str, path: str, body: dict | None = None) -> dict:
     except urllib.error.HTTPError as e:
         text = e.read().decode(errors="replace")
         low = text.lower()
+        scope = re.search(r"missing required scope:?\s*([\w.:-]+)", text, re.I)
+        if scope or "insufficient_scope" in low:
+            missing = scope.group(1) if scope else "a permission it needs"
+            fail(f"{name} accepts the key, but the key lacks the permission {missing}. On "
+                 f"{PROVIDERS[cfg['provider']]['key_page']}, make a key with the permissions "
+                 "inference.chat and inference.models, then run setup again and paste it.")
         if e.code == 401 or e.code == 403:
             fail(f"{name} refused the key. Check it on their site, then run setup again and paste it.")
         if e.code == 402 or "insufficient" in low or "billing" in low:
@@ -116,12 +162,17 @@ def call(cfg: dict, method: str, path: str, body: dict | None = None) -> dict:
         fail(f"{name} took longer than {TIMEOUT} seconds. Try a shorter brief or a faster model.")
 
 
+# Models that cannot answer a brief: embeddings, rerankers, speech, images, OCR. Melious lists
+# them beside the chat models with nothing to tell them apart but the name (4 Dec 2026).
+NOT_CHAT = re.compile(r"embed|bge-|(^|/)multilingual-e5|rerank|whisper|flux-|ocr|tts|dall-e|"
+                      r"stable-diffusion|image", re.I)
+
+
 def model_list(cfg: dict) -> list[dict]:
-    """The chat models offered today, with whatever the provider says about them.
-    Embedding models cannot answer a brief, so they are left out."""
+    """The chat models offered today, with whatever the provider says about them."""
     path = "/models?metadata=true" if cfg["provider"] == "llmbase" else "/models"
     return sorted((m for m in call(cfg, "GET", path).get("data", [])
-                   if m.get("id") and "embed" not in m["id"].lower()), key=lambda m: m["id"])
+                   if m.get("id") and not NOT_CHAT.search(m["id"])), key=lambda m: m["id"])
 
 
 def model_ids(cfg: dict) -> list[str]:
@@ -147,9 +198,9 @@ def describe(m: dict, currency: str) -> str:
     return "; ".join(bits)
 
 
-def resolve(cfg: dict, wanted: str) -> str:
+def resolve(cfg: dict, wanted: str, ids: list[str] | None = None) -> str:
     """Turns a loose name ('kimi', 'glm-5.3-flash') into an ID the provider offers."""
-    ids = model_ids(cfg)
+    ids = model_ids(cfg) if ids is None else ids
     if wanted in ids:
         return wanted
     short = wanted.split("/")[-1].lower()
@@ -168,23 +219,42 @@ def resolve(cfg: dict, wanted: str) -> str:
 
 
 def save_key(provider: str, key: str):
-    """Writes the key to a file only this user can read."""
+    """Adds the key to a file only this user can read. The other providers' keys stay;
+    the provider saved last becomes the default."""
+    st = read_settings()
+    st["keys"][provider] = {"api_key": key, "model": PROVIDERS[provider]["default_model"]}
+    st["default"] = provider
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(CONFIG.parent, 0o700)
-    fd = os.open(CONFIG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = CONFIG.with_name(CONFIG.name + ".new")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump({"provider": provider, "api_key": key,
-                   "model": PROVIDERS[provider]["default_model"]}, f, indent=2)
-    os.chmod(CONFIG, 0o600)
+        json.dump(st, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONFIG)
 
 
-def checked() -> tuple:
-    """Runs check and returns (worked, the sentence it printed)."""
-    out, err = io.StringIO(), io.StringIO()
+def check_one(cfg: dict) -> str:
+    """One provider's key: the sentence check prints, or the script stops with the reason."""
+    name = PROVIDERS[cfg["provider"]]["name"]
+    if cfg["provider"] == "llmbase":
+        call(cfg, "GET", "/balance")   # /models answers without a key; this one needs it
+    ids = model_ids(cfg)
+    try:   # a key that works is the point here; a renamed default model is said, not a failure
+        with contextlib.redirect_stderr(io.StringIO()):
+            default = f"Default model: {resolve(cfg, cfg['model'], ids)}."
+    except SystemExit:
+        default = (f"The default model {cfg['model']} is not on its list today; "
+                   "name one from `ask-model models` when you ask.")
+    return f"OK: {name} accepts the key and offers {len(ids)} models. {default}"
+
+
+def checked(provider: str, key: str) -> tuple:
+    """Checks a key before it is saved. Returns (worked, the sentence to show)."""
+    err = io.StringIO()
     try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            cmd_check(None)
-        return True, out.getvalue().strip()
+        with contextlib.redirect_stderr(err):
+            return True, check_one(provider_config(provider, key))
     except SystemExit:
         return False, err.getvalue().strip()
 
@@ -207,6 +277,8 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 
 FORM = """<p>Paste the API key you made on your provider's site. It is saved on this computer only,
 in a file only you can read. It does not go through the chat with Claude.</p>
+<p><small>You can keep a key for each provider: saving a Melious key keeps your LLMBase key, and
+the other way round. The key you save last is the one used unless you name the other.</small></p>
 <form method="post" action="/{token}/save">
 <label><input type="radio" name="provider" value="llmbase" {llmbase}> LLMBase
  <small>(key from <a href="https://llmbase.ai" target="_blank">llmbase.ai</a>: Dashboard, API Keys)</small></label>
@@ -258,15 +330,15 @@ def setup_in_browser():
             if provider not in PROVIDERS or not key or any(c.isspace() for c in key):
                 return self.reply(page('<div class="msg bad">Choose a provider and paste one key, '
                                        'with no spaces.</div>', provider or "melious"))
-            save_key(provider, key)
-            ok, said = checked()
+            ok, said = checked(provider, key)
             if ok:
+                save_key(provider, key)
                 result["said"] = said
                 self.reply(page(f'<div class="msg ok"><b>Saved and checked.</b> {html.escape(said)}</div>'
                                 '<p>You can close this tab and go back to Claude.</p>', show_form=False))
                 done.set()
             else:
-                self.reply(page(f'<div class="msg bad"><b>The key was saved, but the check failed.</b> '
+                self.reply(page(f'<div class="msg bad"><b>The key was not saved: the check failed.</b> '
                                 f'{html.escape(said)}</div><p>Fix it and paste the key again.</p>', provider))
 
         def log_message(self, *a):
@@ -298,38 +370,60 @@ def setup_in_terminal():
     key = getpass.getpass(f"Paste your {PROVIDERS[provider]['name']} key (it stays hidden), then press Return: ").strip()
     if not key:
         fail("No key was pasted.")
+    print("Checking the key...")
+    ok, said = checked(provider, key)
+    if not ok:
+        fail(f"The key was not saved. {said}")
     save_key(provider, key)
-    print(f"Saved in {CONFIG} (only you can read it). Checking it now...")
-    cmd_check(None)
+    print(f"Saved in {CONFIG} (only you can read it). {said}")
 
 
 def cmd_setup(a):
     setup_in_terminal() if a.terminal else setup_in_browser()
 
 
-def cmd_check(_a):
-    cfg = load_config()
-    name = PROVIDERS[cfg["provider"]]["name"]
-    ids = model_ids(cfg)
-    if cfg["provider"] == "llmbase":
-        call(cfg, "GET", "/balance")   # /models answers without a key; this one needs it
-    try:   # a key that works is the point here; a renamed default model is said, not a failure
-        with contextlib.redirect_stderr(io.StringIO()):
-            default = f"Default model: {resolve(cfg, cfg['model'])}."
-    except SystemExit:
-        default = (f"The default model {cfg['model']} is not on its list today; "
-                   "name one from `ask-model models` when you ask.")
-    print(f"OK: {name} accepts the key and offers {len(ids)} models. {default}")
+def chosen(a) -> list[str]:
+    """The providers a command covers: the one named with --provider, else every saved one."""
+    if getattr(a, "provider", None):
+        load_config(a.provider)                    # says so when that key is not set up
+        return [a.provider]
+    providers = saved_providers()
+    if not providers:
+        load_config()                              # says no key is set up
+    return providers
 
 
-def cmd_models(_a):
-    cfg = load_config()
-    currency = "$" if cfg["provider"] == "llmbase" else ""
-    default = cfg["model"].split("/")[-1].lower()
-    for m in model_list(cfg):
-        mark = "   (default)" if m["id"].split("/")[-1].lower() == default else ""
-        info = describe(m, currency)
-        print(m["id"] + mark + (f"\n    {info}" if info else ""))
+def cmd_check(a):
+    providers = chosen(a)
+    failed = False
+    for i, p in enumerate(providers):
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                line = check_one(load_config(p))
+            if len(providers) > 1 and i == 0:
+                line += " (your default provider)"
+            print(line)
+        except SystemExit:
+            print(err.getvalue().strip(), file=sys.stderr)
+            failed = True
+    if failed:
+        sys.exit(1)
+
+
+def cmd_models(a):
+    providers = chosen(a)
+    for i, p in enumerate(providers):
+        cfg = load_config(p)
+        if len(providers) > 1:
+            print(f"{'' if i == 0 else chr(10)}== {PROVIDERS[p]['name']}"
+                  f"{' (your default provider)' if i == 0 else ''} ==")
+        currency = "$" if cfg["provider"] == "llmbase" else ""
+        default = cfg["model"].split("/")[-1].lower()
+        for m in model_list(cfg):
+            mark = "   (default)" if m["id"].split("/")[-1].lower() == default else ""
+            info = describe(m, currency)
+            print(m["id"] + mark + (f"\n    {info}" if info else ""))
 
 
 def read_text(arg: str) -> str:
@@ -341,9 +435,32 @@ def read_text(arg: str) -> str:
     return p.read_text()
 
 
+def pick_for_ask(a) -> tuple:
+    """Provider and model for one call. Without --provider, a model the default provider does
+    not offer is looked for at the other provider with a key."""
+    if a.provider:
+        cfg = load_config(a.provider)
+        return cfg, resolve(cfg, a.model or cfg["model"])
+    providers = saved_providers() or [None]
+    first_error = None
+    for p in providers:
+        cfg = load_config(p)
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                return cfg, resolve(cfg, a.model or cfg["model"])
+        except SystemExit:
+            said = err.getvalue().strip()
+            first_error = first_error or said
+            # Look further only when this provider has no such model: a name that fits several
+            # models here, or no key, or no credit, is said, never sent to another account.
+            if not a.model or not said.startswith("No model called"):
+                fail(said)
+    fail(first_error)
+
+
 def cmd_ask(a):
-    cfg = load_config()
-    model = resolve(cfg, a.model or cfg["model"])   # the default too: providers rename models
+    cfg, model = pick_for_ask(a)   # resolve the default too: providers rename models
     messages = []
     if a.system:
         messages.append({"role": "system", "content": read_text(a.system)})
@@ -372,9 +489,12 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     st = sub.add_parser("setup", help="opens a page in your browser where you paste your key")
     st.add_argument("--terminal", action="store_true", help="ask for the key in this terminal instead")
-    sub.add_parser("check", help="is the key set, and does the provider answer?")
-    sub.add_parser("models", help="the models your provider offers today")
+    ch = sub.add_parser("check", help="are the keys set, and do the providers answer?")
+    mo = sub.add_parser("models", help="the models each of your providers offers today")
     ask = sub.add_parser("ask", help="send a brief, print the answer")
+    for p in (ch, mo, ask):
+        p.add_argument("--provider", choices=sorted(PROVIDERS),
+                       help="use this provider's key instead of the default")
     ask.add_argument("brief", help="file with the brief, or - to read it from stdin")
     ask.add_argument("--model", help="a model ID or a loose name such as kimi or glm-5.3-flash")
     ask.add_argument("--system", help="file with a role or instructions for the model")
